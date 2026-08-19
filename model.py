@@ -24,7 +24,7 @@ def match_condition(rule, hvars):
 
     Args:
         rule:  one rule dict from mesh.yaml
-        hvars: dict mapping header name → Z3 Bool variable
+        hvars: dict mapping header name -> Z3 Bool variable
 
     Returns:
         Z3 boolean expression representing when this rule matches
@@ -37,7 +37,12 @@ def match_condition(rule, hvars):
         var = hvars[header]
         clauses.append(var if value == "true" else Not(var))
 
-    return And(clauses) if len(clauses) > 1 else clauses[0]
+    if len(clauses) == 0:
+        return BoolVal(True)   # match block with no headers = catch-all
+    elif len(clauses) == 1:
+        return clauses[0]
+    else:
+        return And(clauses)
 
 
 def create_model(mesh, policy):
@@ -45,13 +50,13 @@ def create_model(mesh, policy):
     Verify that a service mesh routing config satisfies three constraint families.
 
     Args:
-        mesh:   dict from mesh.yaml — has:
+        mesh:   dict from mesh.yaml -- has:
                   'services': list of {name: str, subsets: [str]}
                   'routes':   list of VirtualService-style entries:
                               {host: str,
                                rules: [{match?: {headers: {k: "true"|"false"}},
                                         destination: {service: str, subset: str}}]}
-        policy: dict from policy.yaml — has:
+        policy: dict from policy.yaml -- has:
                   'isolation': list of {name: str, deny: {from: str, to: str}}
 
     Returns:
@@ -62,14 +67,9 @@ def create_model(mesh, policy):
     The three constraint families
     -------------------------------------------------------------------------
 
-    All three constraints require symbolic reasoning over request headers.
-    A request is modeled as a tuple of Z3 Bool variables — one per known
-    header. The solver can assign these freely, representing any request
-    the mesh might receive.
-
-    CONSTRAINT 1 — route_gap
+    CONSTRAINT 1 -- route_gap
         A VirtualService has a "gap" if there exists a request (a specific
-        assignment of header values) that no rule matches. Requests that
+        assignment of header values) that no rule matches.  Requests that
         fall into the gap have no destination and return 503 silently.
 
         A structural check (look for a rule with no 'match' block) gives
@@ -78,120 +78,148 @@ def create_model(mesh, policy):
         Only symbolic reasoning can determine whether the union of all match
         conditions is exhaustive.
 
-        Encoding: assert that a gap EXISTS, then check satisfiability.
-        If SAT, the model gives the concrete header values that fall through.
+        Encoding: use a separate solver to check whether gap_exists is
+        satisfiable.  If SAT, a gap truly exists -- assert BoolVal(False)
+        into the main solver so the constraint name appears in the unsat
+        core.  If UNSAT, no gap -- assert BoolVal(True).
 
-            hvars = {h: header_var(h) for h in KNOWN_HEADERS}
-            conds = [match_condition(rule, hvars) for rule in route['rules']]
-
-            # A request falls through if no rule matches
+            conds = [match_condition(rule, hvars) for rule in rules]
             gap_exists = And([Not(c) for c in conds])
+            gap_solver = Solver(); gap_solver.add(gap_exists)
+            has_gap = (gap_solver.check() == sat)
+            solver.assert_and_track(BoolVal(not has_gap), f"route_gap:{host}")
 
-            # Assert the NEGATION: no gap should exist
-            solver.assert_and_track(
-                Not(gap_exists),          # i.e., Not(And(Not(c0), Not(c1), ...))
-                f"route_gap:{route['host']}"
-            )
-
-        If this constraint ends up in the unsat core, it means a gap exists.
-        To show the student a concrete counterexample, separately check:
-
-            gap_solver = Solver()
-            gap_solver.add(gap_exists)
-            if gap_solver.check() == sat:
-                m = gap_solver.model()   # m[hvars['x-beta']] etc. give the gap request
-
-    CONSTRAINT 2 — rule_shadowed
+    CONSTRAINT 2 -- rule_shadowed
         A routing rule is "shadowed" if it can never fire: every request
         that satisfies its match condition also satisfies an earlier rule's
         condition, so the earlier rule always preempts it.
 
         Encoding: for rule j, ask whether there is ANY request that matches
-        rule j but does NOT match any rule before it. If UNSAT, rule j is
-        permanently shadowed and can never execute.
+        rule j but does NOT match any rule before it.  If UNSAT, rule j is
+        permanently shadowed.  We use a separate fire_solver to check
+        satisfiability, then assert BoolVal accordingly into the main
+        solver so that the constraint name appears in the unsat core.
 
-            for j, rule in enumerate(route['rules']):
-                if j == 0:
-                    continue  # first rule cannot be shadowed
-                cond_j = match_condition(rule, hvars)
-                earlier_conds = [match_condition(route['rules'][i], hvars)
-                                 for i in range(j)]
-
-                # Can rule j fire? Assert: rule j matches AND no earlier rule matches
-                can_fire = And(cond_j, And([Not(c) for c in earlier_conds]))
-
-                # Assert the NEGATION: rule j must be able to fire
-                solver.assert_and_track(
-                    Not(Not(can_fire)),   # simplifies to: can_fire must be satisfiable
-                    f"rule_shadowed:{route['host']}:rule{j}"
-                )
-
-        Important: assert_and_track requires a Z3 formula, not a satisfiability
-        query. The trick is to assert that the rule CAN fire as a constraint.
-        If the solver finds the overall system unsat and this constraint is in
-        the core, it means can_fire is unsatisfiable — i.e., the rule is shadowed.
-
-        Alternatively, check each rule independently with a separate Solver:
-
+            can_fire = And(cond_j, And([Not(c) for c in earlier_conds]))
             fire_solver = Solver()
             fire_solver.add(can_fire)
             shadowed = (fire_solver.check() == unsat)
-            solver.assert_and_track(BoolVal(not shadowed),
-                                    f"rule_shadowed:{route['host']}:rule{j}")
+            solver.assert_and_track(BoolVal(not shadowed), name)
 
-    CONSTRAINT 3 — isolation
+    CONSTRAINT 3 -- isolation
         For each policy `deny: {from: A, to: B}`, no combination of request
         headers should route traffic to service B via the VirtualService for
-        host B. Encode routing as a nested If-then-else over header variables,
-        then assert the forbidden destination is unreachable.
+        host B.  Encode routing as a nested If-then-else over header
+        variables, then assert the forbidden destination is avoidable.
 
-            svc_ids = {s['name']: i for i, s in enumerate(mesh['services'])}
+        This is an existential constraint: the solver must find at least one
+        header assignment where dest_expr != to_id.  If every possible
+        request routes to `to`, the constraint is unsatisfiable and appears
+        in the unsat core.
 
-            # Build routing expression for the VirtualService targeting host B
-            # Rules are evaluated top-to-bottom; first match wins.
-            # Start from the last rule and fold backwards into nested If:
-            #
-            #   dest = If(cond_0, dest_0,
-            #          If(cond_1, dest_1,
-            #             ...))
-            #
-            # (If the last rule has no match, it's the catch-all base case.)
-
-            rules = route['rules']
-            dest_expr = IntVal(svc_ids[rules[-1]['destination']['service']])
+            dest_expr = IntVal(svc_ids[last_dest])
             for rule in reversed(rules[:-1]):
-                cond = match_condition(rule, hvars)
-                d    = svc_ids[rule['destination']['service']]
                 dest_expr = If(cond, IntVal(d), dest_expr)
-
-            solver.assert_and_track(
-                dest_expr != svc_ids[policy_entry['deny']['to']],
-                f"isolation:{policy_entry['name']}"
-            )
-
-    -------------------------------------------------------------------------
-    Starter outline — fill in each section
-    -------------------------------------------------------------------------
-
+            solver.assert_and_track(dest_expr != to_id, name)
+    """
     svc_ids = {s['name']: i for i, s in enumerate(mesh['services'])}
     hvars   = {h: header_var(h) for h in KNOWN_HEADERS}
 
     solver = Solver()
 
+    # ---- Constraints 1 & 2: route_gap and rule_shadowed ----
     for route in mesh['routes']:
         rules = route['rules']
+        conds = [match_condition(rule, hvars) for rule in rules]
 
-        # Constraint 1: route_gap
-        # TODO
+        # Constraint 1: route_gap -- no request should fall through all rules
+        if len(conds) == 0:
+            # No rules at all => every request is a gap
+            solver.assert_and_track(BoolVal(False), f"route_gap:{route['host']}")
+        else:
+            gap_exists = And([Not(c) for c in conds])
+            # Check independently whether a gap exists
+            gap_solver = Solver()
+            gap_solver.add(gap_exists)
+            has_gap = (gap_solver.check() == sat)
+            # BoolVal(False) if gap exists (in unsat core), BoolVal(True) if not
+            solver.assert_and_track(
+                BoolVal(not has_gap),
+                f"route_gap:{route['host']}"
+            )
 
-        # Constraint 2: rule_shadowed
-        # TODO
+        # Constraint 2: rule_shadowed -- each rule (except first) must be
+        # reachable, i.e. there exists a request matching it but no earlier rule
+        for j in range(1, len(rules)):
+            cond_j = conds[j]
+            earlier_conds = conds[:j]
 
-    # Constraint 3: isolation
-    # Build a routing expression for each relevant VirtualService, then
-    # assert the forbidden destination is unreachable.
-    # TODO
+            # Can rule j fire? It must match AND no earlier rule matches
+            if len(earlier_conds) == 1:
+                can_fire = And(cond_j, Not(earlier_conds[0]))
+            else:
+                can_fire = And(cond_j, And([Not(c) for c in earlier_conds]))
 
-    raise NotImplementedError("TODO: implement create_model")
-    """
-    raise NotImplementedError("TODO: implement create_model")
+            # Check independently whether rule j can ever fire
+            fire_solver = Solver()
+            fire_solver.add(can_fire)
+            shadowed = (fire_solver.check() == unsat)
+
+            # Assert into main solver: BoolVal(False) if shadowed (will be
+            # in unsat core), BoolVal(True) if reachable (always satisfied)
+            solver.assert_and_track(
+                BoolVal(not shadowed),
+                f"rule_shadowed:{route['host']}:rule{j}"
+            )
+
+    # ---- Constraint 3: isolation ----
+    isolation_entries = policy.get('isolation', []) or []
+    for policy_entry in isolation_entries:
+        to_service = policy_entry['deny']['to']
+
+        # Find the VirtualService route for the 'to' service
+        route = None
+        for r in mesh['routes']:
+            if r['host'] == to_service:
+                route = r
+                break
+
+        if route is None:
+            # No route for this service -- cannot be reached, skip
+            continue
+
+        rules = route['rules']
+
+        # Build routing expression: nested If from last rule backwards
+        # dest = If(cond_0, dest_0, If(cond_1, dest_1, ... last_dest))
+        if len(rules) == 0:
+            # No rules: dest_expr is undefined, treat as a gap (no routing)
+            solver.assert_and_track(
+                BoolVal(False),
+                f"isolation:{policy_entry['name']}"
+            )
+            continue
+
+        dest_expr = IntVal(svc_ids[rules[-1]['destination']['service']])
+        for rule in reversed(rules[:-1]):
+            cond = match_condition(rule, hvars)
+            d = svc_ids[rule['destination']['service']]
+            dest_expr = If(cond, IntVal(d), dest_expr)
+
+        # Assert: the forbidden destination must be avoidable.
+        # This is an existential constraint: the solver must find at least
+        # one header assignment where dest_expr != to_id.  If no such
+        # assignment exists (all requests route to `to`), the solver is
+        # UNSAT and this constraint appears in the unsat core.
+        #
+        # Intuition: the policy denies traffic from `from` to `to`.  If
+        # every possible request routes to `to`, then traffic from `from`
+        # certainly reaches `to` -- isolation violated.  If at least one
+        # request avoids `to`, the routing can respect the policy (e.g.
+        # unauthenticated traffic is redirected to `auth` instead).
+        solver.assert_and_track(
+            dest_expr != svc_ids[to_service],
+            f"isolation:{policy_entry['name']}"
+        )
+
+    return solver
