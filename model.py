@@ -24,7 +24,7 @@ def match_condition(rule, hvars):
 
     Args:
         rule:  one rule dict from mesh.yaml
-        hvars: dict mapping header name -> Z3 Bool variable
+        hvars: dict mapping header name →  Z3 Bool variable
 
     Returns:
         Z3 boolean expression representing when this rule matches
@@ -37,12 +37,7 @@ def match_condition(rule, hvars):
         var = hvars[header]
         clauses.append(var if value == "true" else Not(var))
 
-    if len(clauses) == 0:
-        return BoolVal(True)   # match block with no headers = catch-all
-    elif len(clauses) == 1:
-        return clauses[0]
-    else:
-        return And(clauses)
+     return And(clauses) if len(clauses) > 1 else clauses[0]
 
 
 def create_model(mesh, policy):
