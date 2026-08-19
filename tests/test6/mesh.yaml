@@ -1,0 +1,26 @@
+services:
+  - name: checkout
+    subsets: [v1, v2, debug]
+
+routes:
+  - host: checkout
+    rules:
+      - match:
+          headers:
+            x-beta: "true"           # rule 0: broad -- fires for any x-beta=true
+        destination:
+          service: checkout
+          subset: v2
+      - match:
+          headers:
+            x-beta: "false"           # rule 1: NOT shadowed -- x-beta=false never matches rule 0
+        destination:
+          service: checkout
+          subset: v1
+      - match:
+          headers:
+            x-beta: "true"
+            x-internal: "true"        # rule 2: SHADOWED by rule 0 (non-adjacent)
+        destination:                   # every request matching rule 2 also matches rule 0
+          service: checkout
+          subset: debug
